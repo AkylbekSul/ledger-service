@@ -32,7 +32,7 @@ func (r *LedgerRepository) InitDB() error {
 			id BIGSERIAL PRIMARY KEY,
 			account_id VARCHAR(255) NOT NULL,
 			payment_id VARCHAR(255) NOT NULL,
-			type VARCHAR(50) NOT NULL,
+			entry_type VARCHAR(50) NOT NULL,
 			amount DECIMAL(20,2) NOT NULL,
 			balance DECIMAL(20,2) NOT NULL,
 			idempotency_key VARCHAR(255) UNIQUE,
@@ -92,7 +92,7 @@ func (r *LedgerRepository) RecordEntry(tx *sql.Tx, accountID, paymentID, entryTy
 
 	// Insert ledger entry (idempotency check)
 	_, err = tx.Exec(`
-		INSERT INTO ledger_entries (account_id, payment_id, type, amount, balance, idempotency_key)
+		INSERT INTO ledger_entries (account_id, payment_id, entry_type, amount, balance, idempotency_key)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (idempotency_key) DO NOTHING
 	`, accountID, paymentID, entryType, amount, newBalance, idempotencyKey)
@@ -123,7 +123,7 @@ func (r *LedgerRepository) GetAccountByID(ctx context.Context, accountID string)
 
 func (r *LedgerRepository) GetEntriesByAccount(ctx context.Context, accountID string) ([]models.LedgerEntry, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, account_id, payment_id, type, amount, balance, created_at
+		SELECT id, account_id, payment_id, entry_type, amount, balance, created_at
 		FROM ledger_entries
 		WHERE account_id = $1
 		ORDER BY created_at DESC
@@ -149,7 +149,7 @@ func (r *LedgerRepository) GetEntriesByAccount(ctx context.Context, accountID st
 
 func (r *LedgerRepository) GetEntriesByPayment(ctx context.Context, paymentID string) ([]models.LedgerEntry, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, account_id, payment_id, type, amount, balance, created_at
+		SELECT id, account_id, payment_id, entry_type, amount, balance, created_at
 		FROM ledger_entries
 		WHERE payment_id = $1
 		ORDER BY created_at ASC
