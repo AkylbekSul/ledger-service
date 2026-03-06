@@ -2,7 +2,9 @@ FROM golang:1.21-alpine AS builder
 
 WORKDIR /app
 
-COPY . .
+COPY services/ledger-service/ /app/services/ledger-service/
+
+WORKDIR /app/services/ledger-service
 
 RUN go mod download && go mod tidy
 
@@ -14,7 +16,7 @@ RUN apk --no-cache add ca-certificates
 
 WORKDIR /root/
 
-COPY --from=builder /app/ledger-service .
+COPY --from=builder /app/services/ledger-service/ledger-service .
 
 EXPOSE 8084
 
