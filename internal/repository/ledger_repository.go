@@ -5,8 +5,10 @@ import (
 	"database/sql"
 
 	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
 
 	"github.com/akylbek/payment-system/ledger-service/internal/models"
+	"github.com/akylbek/payment-system/ledger-service/internal/telemetry"
 )
 
 type LedgerRepository struct {
@@ -139,6 +141,10 @@ func (r *LedgerRepository) GetEntriesByAccount(ctx context.Context, accountID st
 		var entry models.LedgerEntry
 		if err := rows.Scan(&entry.ID, &entry.AccountID, &entry.PaymentID,
 			&entry.Type, &entry.Amount, &entry.Balance, &entry.CreatedAt); err != nil {
+			telemetry.Logger.Error("Failed to scan account ledger entry",
+				zap.String("account_id", accountID),
+				zap.Error(err),
+			)
 			continue
 		}
 		entries = append(entries, entry)
@@ -164,6 +170,10 @@ func (r *LedgerRepository) GetEntriesByPayment(ctx context.Context, paymentID st
 		var entry models.LedgerEntry
 		if err := rows.Scan(&entry.ID, &entry.AccountID, &entry.PaymentID,
 			&entry.Type, &entry.Amount, &entry.Balance, &entry.CreatedAt); err != nil {
+			telemetry.Logger.Error("Failed to scan payment ledger entry",
+				zap.String("payment_id", paymentID),
+				zap.Error(err),
+			)
 			continue
 		}
 		entries = append(entries, entry)

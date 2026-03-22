@@ -5,8 +5,10 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
 	"github.com/akylbek/payment-system/ledger-service/internal/interfaces"
+	"github.com/akylbek/payment-system/ledger-service/internal/telemetry"
 )
 
 type LedgerHandler struct {
@@ -26,6 +28,10 @@ func (h *LedgerHandler) GetAccountBalance(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		telemetry.Logger.Error("Failed to fetch account balance",
+			zap.String("account_id", accountID),
+			zap.Error(err),
+		)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch account"})
 		return
 	}
@@ -38,6 +44,10 @@ func (h *LedgerHandler) GetAccountEntries(c *gin.Context) {
 
 	entries, err := h.repo.GetEntriesByAccount(c.Request.Context(), accountID)
 	if err != nil {
+		telemetry.Logger.Error("Failed to fetch account entries",
+			zap.String("account_id", accountID),
+			zap.Error(err),
+		)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch entries"})
 		return
 	}
@@ -50,6 +60,10 @@ func (h *LedgerHandler) GetPaymentEntries(c *gin.Context) {
 
 	entries, err := h.repo.GetEntriesByPayment(c.Request.Context(), paymentID)
 	if err != nil {
+		telemetry.Logger.Error("Failed to fetch payment entries",
+			zap.String("payment_id", paymentID),
+			zap.Error(err),
+		)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch entries"})
 		return
 	}
