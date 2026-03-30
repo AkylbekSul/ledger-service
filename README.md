@@ -1,16 +1,16 @@
 # Ledger Service
 
-The Ledger Service is a microservice that maintains an immutable financial ledger of all payment transactions. It consumes payment state change events from Kafka and provides APIs for querying transaction history and balances.
+The Ledger Service is a microservice that maintains an immutable financial ledger of all payment transactions. It consumes payment state change events from Kafka and provides APIs for querying transaction history and account balances.
 
 ## Overview
 
 The Ledger Service is responsible for:
-- Recording all payment state transitions in an immutable ledger
-- Maintaining accurate financial records
+- Recording all payment state transitions in an immutable, append-only ledger
+- Maintaining accurate financial records using double-entry bookkeeping
 - Providing transaction history and audit trails
 - Supporting balance calculations and reconciliation
 - Event-driven updates via Kafka
-- Double-entry bookkeeping principles
+- Platform fee calculation on successful payments
 
 ## Architecture
 
@@ -22,12 +22,13 @@ Kafka (payment.state.changed) → Ledger Service → PostgreSQL (immutable ledge
 
 ## Technology Stack
 
-- **Language**: Go 1.21+
+- **Language**: Go 1.21
 - **Web Framework**: Gin
 - **Database**: PostgreSQL (append-only tables)
-- **Message Broker**: Kafka (consumer)
-- **Observability**: OpenTelemetry + Jaeger + Prometheus
+- **Message Broker**: Kafka (consumer via segmentio/kafka-go)
+- **Observability**: OpenTelemetry + Jaeger (OTLP HTTP) + Prometheus
 - **Logging**: Zap (Uber)
+- **Decimal Precision**: shopspring/decimal
 
 ## Configuration
 
@@ -37,87 +38,10 @@ The service uses environment variables for configuration:
 |----------|-------------|---------|
 | `PORT` | HTTP server port | `8084` |
 | `DATABASE_URL` | PostgreSQL connection string | Required |
-| `KAFKA_BROKERS` | Kafka broker addresses | Required |
-| `JAEGER_ENDPOINT` | Jaeger collector endpoint | Optional |
+| `KAFKA_BROKERS` | Comma-separated Kafka broker addresses | Required |
+| `JAEGER_ENDPOINT` | Jaeger OTLP HTTP collector endpoint | `jaeger:4318` |
 
 ## API Endpoints
-
-### Get Ledger Entries by Payment ID
-```http
-GET /api/v1/ledger/payment/:payment_id
-```
-
-**Response**: `200 OK`
-```json
-{
-  "payment_id": "payment-uuid",
-  "entries": [
-    {
-      "id": 1,
-      "payment_id": "payment-uuid",
-      "event_type": "PAYMENT_CREATED",
-      "amount": 100.50,
-      "currency": "USD",
-      "debit_account": "customer-123",
-      "credit_account": "merchant-456",
-      "status": "NEW",
-      "created_at": "2026-02-13T10:00:00Z"
-    },
-    {
-      "id": 2,
-      "payment_id": "payment-uuid",
-      "event_type": "PAYMENT_APPROVED",
-      "amount": 100.50,
-      "currency": "USD",
-      "debit_account": "customer-123",
-      "credit_account": "merchant-456",
-      "status": "APPROVED",
-      "created_at": "2026-02-13T10:00:05Z"
-    }
-  ]
-}
-```
-
-### Get Account Balance
-```http
-GET /api/v1/ledger/balance/:account_id
-```
-
-**Response**: `200 OK`
-```json
-{
-  "account_id": "customer-123",
-  "balance": -1500.75,
-  "currency": "USD",
-  "as_of": "2026-02-13T10:00:00Z"
-}
-```
-
-### Get Transaction History
-```http
-GET /api/v1/ledger/history/:account_id?limit=50&offset=0
-```
-
-**Response**: `200 OK`
-```json
-{
-  "account_id": "customer-123",
-  "transactions": [
-    {
-      "id": 100,
-      "payment_id": "payment-uuid",
-      "amount": -100.50,
-      "currency": "USD",
-      "description": "PAYMENT_APPROVED",
-      "balance_after": -1500.75,
-      "created_at": "2026-02-13T10:00:00Z"
-    }
-  ],
-  "total_count": 150,
-  "limit": 50,
-  "offset": 0
-}
-```
 
 ### Health Check
 ```http
@@ -137,43 +61,191 @@ GET /health
 GET /metrics
 ```
 
+### Get Account Balance
+```http
+GET /accounts/:id/balance
+```
+
+Returns account details including the current balance.
+
+**Response**: `200 OK`
+```json
+{
+  "id": "merchant-abc12345",
+  "type": "merchant",
+  "balance": "98.00",
+  "created_at": "2026-02-13T10:00:00Z"
+}
+```
+
+### Get Account Ledger Entries
+```http
+GET /accounts/:id/entries
+```
+
+Returns the most recent 100 ledger entries for an account, ordered by creation date descending.
+
+**Response**: `200 OK`
+```json
+[
+  {
+    "id": 1,
+    "account_id": "merchant-abc12345",
+    "payment_id": "payment-uuid",
+    "type": "credit",
+    "amount": "98.00",
+    "balance": "98.00",
+    "created_at": "2026-02-13T10:00:05Z"
+  }
+]
+```
+
+### Get Payment Ledger Entries
+```http
+GET /payments/:id/entries
+```
+
+Returns all ledger entries associated with a payment, ordered by creation date ascending.
+
+**Response**: `200 OK`
+```json
+[
+  {
+    "id": 1,
+    "account_id": "merchant-abc12345",
+    "payment_id": "payment-uuid",
+    "type": "credit",
+    "amount": "98.00",
+    "balance": "98.00",
+    "created_at": "2026-02-13T10:00:05Z"
+  },
+  {
+    "id": 2,
+    "account_id": "platform-001",
+    "payment_id": "payment-uuid",
+    "type": "credit",
+    "amount": "2.00",
+    "balance": "2.00",
+    "created_at": "2026-02-13T10:00:05Z"
+  }
+]
+```
+
 ## Kafka Event Consumption
 
-### Subscribe to: `payment.state.changed`
+### Topic: `payment.state.changed`
 
-The service consumes payment state change events from Kafka.
+The service consumes payment state change events from Kafka and processes only events where the state is `SUCCEEDED`.
 
 **Event Message Format**:
 ```json
 {
   "payment_id": "payment-uuid",
-  "previous_state": "NEW",
-  "current_state": "APPROVED",
-  "amount": 100.50,
-  "currency": "USD",
-  "customer_id": "customer-123",
-  "merchant_id": "merchant-456",
-  "changed_at": "2026-02-13T10:00:00Z",
-  "reason": "Fraud check passed"
+  "state": "SUCCEEDED",
+  "previous_state": "PROCESSING",
+  "timestamp": "2026-02-13T10:00:00Z"
 }
 ```
 
 **Consumer Configuration**:
-- Consumer Group: `ledger-service-group`
-- Auto-commit: Disabled (manual commit after successful processing)
-- Offset strategy: Earliest (for replay capability)
+- Consumer Group: `ledger-service`
+- MinBytes: 10KB
+- MaxBytes: 10MB
+- Auto-commit: Disabled (manual handling)
 
-## Ledger Design
+### Payment Processing Logic
+
+When a `SUCCEEDED` payment event is received:
+1. Merchant account is created if it doesn't exist
+2. Platform fee is calculated (fixed $2.00)
+3. Two ledger entries are recorded in a single transaction:
+   - **Merchant credit**: Payment amount minus platform fee
+   - **Platform credit**: Platform fee amount
+4. Account balances are updated atomically using row-level locks
+
+## Database Schema
+
+### Accounts Table
+```sql
+CREATE TABLE accounts (
+    id VARCHAR(255) PRIMARY KEY,
+    type VARCHAR(50) NOT NULL,         -- merchant, platform, customer
+    entity_id VARCHAR(255),
+    currency VARCHAR(3) DEFAULT 'USD',
+    balance DECIMAL(20,2) DEFAULT 0,
+    available_balance DECIMAL(20,2) DEFAULT 0,
+    hold_balance DECIMAL(20,2) DEFAULT 0,
+    status VARCHAR(50) DEFAULT 'active',
+    metadata JSONB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Ledger Entries Table (Immutable)
+```sql
+CREATE TABLE ledger_entries (
+    id BIGSERIAL PRIMARY KEY,
+    account_id VARCHAR(255) NOT NULL REFERENCES accounts(id),
+    payment_id VARCHAR(255) NOT NULL,
+    entry_type VARCHAR(10) NOT NULL,   -- debit, credit
+    amount DECIMAL(20,2) NOT NULL,
+    balance DECIMAL(20,2) NOT NULL,
+    currency VARCHAR(3) DEFAULT 'USD',
+    description TEXT,
+    idempotency_key VARCHAR(255) UNIQUE,
+    metadata JSONB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+-- No UPDATE or DELETE permissions granted to application user
+```
+
+### Settlement Batches Table
+```sql
+CREATE TABLE settlement_batches (
+    id VARCHAR(255) PRIMARY KEY,
+    batch_number VARCHAR(255) UNIQUE NOT NULL,
+    merchant_id VARCHAR(255) NOT NULL REFERENCES accounts(id),
+    total_amount DECIMAL(20,2) NOT NULL,
+    currency VARCHAR(3) DEFAULT 'USD',
+    payment_count INT DEFAULT 0,
+    status VARCHAR(50) DEFAULT 'pending',
+    period_start TIMESTAMP,
+    period_end TIMESTAMP,
+    settled_at TIMESTAMP,
+    metadata JSONB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Transactions Table (Audit Log)
+```sql
+CREATE TABLE transactions (
+    id VARCHAR(255) PRIMARY KEY,
+    payment_id VARCHAR(255),
+    customer_id VARCHAR(255),
+    merchant_id VARCHAR(255),
+    transaction_type VARCHAR(50),
+    amount DECIMAL(20,2),
+    currency VARCHAR(3) DEFAULT 'USD',
+    status VARCHAR(50),
+    balance_before DECIMAL(20,2),
+    balance_after DECIMAL(20,2),
+    description TEXT,
+    metadata JSONB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+## Key Features
 
 ### Double-Entry Bookkeeping
 
-Every transaction creates two entries:
-1. **Debit**: Money leaving an account (customer)
-2. **Credit**: Money entering an account (merchant)
-
+Every successful payment creates balanced entries:
 ```
-Customer Account:  -$100 (Debit)
-Merchant Account:  +$100 (Credit)
+Merchant Account:  +$98.00 (Credit - payment minus fee)
+Platform Account:  +$2.00  (Credit - platform fee)
 ```
 
 ### Immutability
@@ -183,88 +255,46 @@ Merchant Account:  +$100 (Credit)
 - Complete audit trail maintained
 - Point-in-time balance reconstruction possible
 
-### Event Types
-
-The ledger records these event types:
-- `PAYMENT_CREATED`: Initial payment creation
-- `PAYMENT_APPROVED`: Fraud check passed
-- `PAYMENT_REJECTED`: Fraud check failed
-- `PAYMENT_PROCESSING`: Payment being processed
-- `PAYMENT_COMPLETED`: Payment successfully completed
-- `PAYMENT_FAILED`: Payment processing failed
-- `PAYMENT_REFUNDED`: Payment refunded
-
-## Database Schema
-
-### Ledger Entries Table
-```sql
-CREATE TABLE ledger_entries (
-    id BIGSERIAL PRIMARY KEY,
-    payment_id VARCHAR(255) NOT NULL,
-    event_type VARCHAR(50) NOT NULL,
-    amount DECIMAL(19,4) NOT NULL,
-    currency VARCHAR(3) NOT NULL,
-    debit_account VARCHAR(255) NOT NULL,
-    credit_account VARCHAR(255) NOT NULL,
-    status VARCHAR(50) NOT NULL,
-    metadata JSONB,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    
-    -- Indexes for performance
-    INDEX idx_payment_id (payment_id),
-    INDEX idx_debit_account (debit_account),
-    INDEX idx_credit_account (credit_account),
-    INDEX idx_created_at (created_at DESC)
-);
-
--- Ensure immutability
--- No UPDATE or DELETE permissions granted to application user
-```
-
-### Account Balances (Materialized View)
-```sql
-CREATE MATERIALIZED VIEW account_balances AS
-SELECT 
-    account_id,
-    currency,
-    SUM(amount) as balance,
-    MAX(created_at) as last_updated
-FROM (
-    SELECT debit_account as account_id, -amount as amount, currency, created_at
-    FROM ledger_entries
-    UNION ALL
-    SELECT credit_account as account_id, amount as amount, currency, created_at
-    FROM ledger_entries
-) combined
-GROUP BY account_id, currency;
-
--- Refresh periodically or on-demand
-CREATE INDEX idx_account_balances ON account_balances(account_id);
-```
-
-## Key Features
-
-### Event Sourcing
-- Complete history of all state changes
-- Ability to replay events
-- Temporal queries (balance at any point in time)
-- Audit trail for compliance
-
 ### Idempotency
-- Duplicate event detection using payment_id + event_type
+
+- Duplicate event detection using unique `idempotency_key` per entry
 - Safe to replay Kafka messages
-- At-least-once delivery guaranteed
+- `ON CONFLICT DO NOTHING` ensures no duplicate entries
 
 ### Consistency
-- ACID transactions for ledger entries
-- Balance consistency maintained
-- Referential integrity enforced
 
-### Performance Optimization
-- Database connection pooling
-- Batch processing of Kafka messages
-- Indexed queries for fast lookups
-- Materialized views for balance calculations
+- ACID transactions with row-level locks (`SELECT ... FOR UPDATE`)
+- Balance updates are atomic within the same transaction as entry creation
+- Referential integrity enforced via foreign keys
+
+## Project Structure
+```
+ledger-service/
+├── cmd/
+│   └── main.go                  # Application entry point & graceful shutdown
+├── internal/
+│   ├── api/
+│   │   └── router.go            # HTTP router & middleware setup
+│   ├── config/
+│   │   └── config.go            # Environment-based configuration
+│   ├── handlers/
+│   │   └── ledger_handler.go    # HTTP request handlers
+│   ├── interfaces/
+│   │   └── ledger_repository.go # Repository interface contract
+│   ├── models/
+│   │   └── ledger.go            # Domain models (Account, LedgerEntry, Event)
+│   ├── repository/
+│   │   └── ledger_repository.go # PostgreSQL data access layer
+│   ├── service/
+│   │   └── ledger.go            # Business logic & Kafka consumer
+│   └── telemetry/
+│       └── telemetry.go         # Logging, tracing & metrics setup
+├── migrations/
+│   └── 001_ledger_service_schema.sql
+├── Dockerfile
+├── go.mod
+└── README.md
+```
 
 ## Running the Service
 
@@ -277,30 +307,25 @@ export KAFKA_BROKERS="localhost:9092"
 export PORT="8084"
 ```
 
-2. Run database migrations:
-```bash
-# Apply migrations from migrations/ directory
-```
-
-3. Start the service:
+2. Start the service:
 ```bash
 go run cmd/main.go
 ```
 
+The service automatically initializes the database schema and creates a default platform account (`platform-001`) on startup.
+
 ### Docker
 
-Build and run with Docker:
 ```bash
 docker build -t ledger-service .
 docker run -p 8084:8084 \
-  -e DATABASE_URL="..." \
-  -e KAFKA_BROKERS="..." \
+  -e DATABASE_URL="postgresql://user:password@host:5432/ledger_service?sslmode=disable" \
+  -e KAFKA_BROKERS="kafka:9092" \
   ledger-service
 ```
 
 ### Docker Compose
 
-Run as part of the complete system:
 ```bash
 docker-compose up ledger-service
 ```
@@ -310,181 +335,40 @@ docker-compose up ledger-service
 ### External Services
 - **PostgreSQL**: Immutable ledger storage
 - **Kafka**: Payment state change events
-- **Jaeger** (optional): Distributed tracing
+- **Jaeger** (optional): Distributed tracing via OTLP HTTP
 
 ### Upstream Producers
 - **Payment Orchestrator**: Publishes `payment.state.changed` events
 
-### Downstream Consumers
-- **Analytics Services**: Can query ledger data
-- **Reconciliation Services**: Use ledger for settlement
+## Observability
 
-## Monitoring
+### Logging
+- Structured JSON logging via Zap
+- ISO8601 timestamp format
+- Request logging middleware with method, path, status, client IP, and trace ID
+
+### Distributed Tracing
+- OpenTelemetry with OTLP HTTP exporter
+- Trace context propagation from incoming requests
+- Trace ID added to response headers (`X-Trace-ID`)
+- 100% sampling rate
 
 ### Prometheus Metrics
-
-Custom metrics exposed:
-```
-# Ledger metrics
-ledger_entries_created_total{event_type}
-ledger_processing_duration_seconds
-ledger_kafka_lag_seconds
-ledger_balance_calculations_total
-
-# Kafka consumer metrics
-kafka_messages_consumed_total
-kafka_consumer_errors_total
-kafka_commit_duration_seconds
-```
-
-### Key Alerts
-
-Recommended alerts:
-```yaml
-# High Kafka lag
-- alert: LedgerKafkaLag
-  expr: kafka_consumer_lag{service="ledger"} > 1000
-  
-# Failed entry creation
-- alert: LedgerEntryCreationFailed
-  expr: rate(ledger_entry_errors_total[5m]) > 0.01
-
-# Service down
-- alert: LedgerServiceDown
-  expr: up{job="ledger-service"} == 0
-```
-
-## Development
-
-### Project Structure
-```
-ledger-service/
-├── cmd/
-│   └── main.go                  # Application entry point
-├── internal/
-│   ├── api/
-│   │   └── router.go            # HTTP router setup
-│   ├── config/
-│   │   └── config.go            # Configuration management
-│   ├── handlers/
-│   │   └── ledger_handler.go    # HTTP handlers
-│   ├── interfaces/
-│   │   └── ledger_repository.go # Repository interface
-│   ├── models/
-│   │   └── ledger.go            # Domain models
-│   ├── repository/
-│   │   └── ledger_repository.go # Data access layer
-│   ├── service/
-│   │   └── ledger.go            # Business logic & Kafka consumer
-│   └── telemetry/
-│       └── telemetry.go         # Observability setup
-├── migrations/
-│   └── 001_ledger_service_schema.sql
-├── Dockerfile
-└── README.md
-```
-
-### Running Tests
-```bash
-go test ./...
-```
-
-## Reconciliation
-
-### Daily Reconciliation
-```sql
--- Verify double-entry integrity
-SELECT 
-    DATE(created_at) as date,
-    currency,
-    SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END) as total_credits,
-    SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END) as total_debits
-FROM ledger_entries
-GROUP BY DATE(created_at), currency;
-
--- Should always be: total_credits = total_debits
-```
-
-### Balance Verification
-```sql
--- Recalculate balance for an account
-SELECT 
-    account_id,
-    SUM(amount) as calculated_balance
-FROM (
-    SELECT debit_account as account_id, -amount as amount
-    FROM ledger_entries
-    WHERE debit_account = 'customer-123'
-    UNION ALL
-    SELECT credit_account as account_id, amount as amount
-    FROM ledger_entries
-    WHERE credit_account = 'customer-123'
-) combined
-GROUP BY account_id;
-```
-
-## Security Considerations
-
-- Read-only database user for query endpoints
-- Write permissions only for Kafka consumer
-- No DELETE or UPDATE operations allowed on ledger
-- Audit logs for all access
-- Encrypted connections to database
-- Rate limiting on query APIs
-
-## Compliance
-
-The ledger service supports:
-- **PCI-DSS**: Immutable audit trail
-- **SOX**: Financial record retention
-- **GDPR**: Transaction history for data subjects
-- **Audit Requirements**: Complete state change history
-
-## Performance Considerations
-
-### Database Optimization
-- Partitioning by date for large tables
-- Index on frequently queried columns
-- Connection pooling (min: 10, max: 100)
-- Query timeout: 30 seconds
-
-### Kafka Consumer Tuning
-```go
-kafka.ReaderConfig{
-    Brokers:        cfg.KafkaBrokers,
-    Topic:          "payment.state.changed",
-    GroupID:        "ledger-service-group",
-    MinBytes:       1024,        // 1KB
-    MaxBytes:       10485760,    // 10MB
-    CommitInterval: time.Second,
-    MaxWait:        time.Second,
-}
-```
-
-## Disaster Recovery
-
-### Backup Strategy
-- Daily PostgreSQL backups
-- Point-in-time recovery enabled
-- Kafka offset tracking
-- Ability to rebuild from Kafka if needed
-
-### Recovery Procedure
-1. Restore database from backup
-2. Reset Kafka consumer offset to last committed
-3. Replay messages from Kafka
-4. Verify data integrity
-5. Resume normal operation
+- Exposed at `/metrics` endpoint
+- Standard Go runtime and HTTP metrics
 
 ## Graceful Shutdown
 
-The service supports graceful shutdown:
-- Stops consuming from Kafka
-- Completes in-flight ledger writes
-- Commits Kafka offsets
-- Closes database connections
-- Flushes metrics and traces
-- 5-second timeout
+The service handles `SIGINT` and `SIGTERM` signals:
+1. Stops accepting new HTTP connections
+2. Completes in-flight requests
+3. Shuts down telemetry (flushes traces and logs)
+4. 5-second timeout for pending operations
+
+## Running Tests
+```bash
+go test ./...
+```
 
 ## License
 
